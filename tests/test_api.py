@@ -172,6 +172,20 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(data["order_id"], "STREAM-001")
         self.assertIn(data["decision"], {"oui", "non"})
 
+    def test_prometheus_metrics_and_distributed_traces(self):
+        prom = self.client.get("/metrics/prometheus")
+        self.assertEqual(prom.status_code, 200)
+        self.assertIn("eligibilite_http_requests_total", prom.text)
+        self.assertIn("eligibilite_ml_drift_alert", prom.text)
+        self.assertIn("X-Trace-ID", prom.headers)
+        self.assertIn("X-Span-ID", prom.headers)
+
+        traces_resp = self.client.get("/monitoring/traces")
+        self.assertEqual(traces_resp.status_code, 200)
+        traces_data = traces_resp.json()
+        self.assertGreaterEqual(traces_data["count"], 1)
+        self.assertIn("trace_id", traces_data["traces"][0])
+
 
 if __name__ == "__main__":
     unittest.main()

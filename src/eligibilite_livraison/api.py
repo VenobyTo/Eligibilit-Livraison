@@ -3,7 +3,11 @@
 Fonctionnalités :
 - Chargement de l'artefact ML pré-entraîné au démarrage (sans ré-entraînement au boot)
 - Inférence unitaire (/predict) et par lot (/predict/batch)
-- Monitoring complet API + Machine Learning (/health et /metrics)
+- Observabilité 4 piliers :
+  * Métriques JSON (/metrics) & Prometheus (/metrics/prometheus) [ADR-0008]
+  * Traces distribuées W3C (X-Trace-ID, X-Span-ID, /monitoring/traces) [ADR-0009]
+  * Logs structurés JSON sur stdout [ADR-0010]
+  * Monitoring de performance ML & détection de dérive (drift_alert) [ADR-0011]
 - Flux temps-réel (Server-Sent Events) et interface logisticien (/logisticien, /stream/orders, /stream/order)
 - Ré-entraînement à la demande (/train)
 """
@@ -13,14 +17,17 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import sys
 import time
+import uuid
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from typing import Any
 
 import joblib
 import pandas as pd
-from fastapi import FastAPI, HTTPException, status
-from fastapi.responses import HTMLResponse, StreamingResponse
+from fastapi import FastAPI, HTTPException, Request, status
+from fastapi.responses import HTMLResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from eligibilite_livraison.config import (
@@ -34,19 +41,53 @@ from eligibilite_livraison.predict import (
     predict_order_eligibility,
 )
 
-logger = logging.getLogger("eligibilite_livraison.api")
 
-# État en mémoire du modèle et du monitoring
+class JsonLogFormatter(logging.Formatter):
+    """Formateur de logs structurés JSON sur stdout (compatible Promtail / Grafana Loki)."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        payload: dict[str, Any] = {
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "level": record.levelname,
+            "service": PROJECT_NAME,
+            "logger": record.name,
+            "message": record.getMessage(),
+        }
+        for field in ("trace_id", "span_id", "method", "path", "status_code", "duration_ms"):
+            if hasattr(record, field):
+                payload[field] = getattr(record, field)
+        return json.dumps(payload, ensure_ascii=False)
+
+
+def _configure_json_logger() -> logging.Logger:
+    log = logging.getLogger("eligibilite_livraison.api")
+    if not log.handlers:
+        handler = logging.StreamHandler(sys.stdout)
+        handler.setFormatter(JsonLogFormatter())
+        log.addHandler(handler)
+    log.setLevel(logging.INFO)
+    log.propagate = False
+    return log
+
+
+logger = _configure_json_logger()
+
+# État en mémoire du modèle et des 4 piliers d'observabilité
 _model: Any = None
 _start_time: float = time.time()
 _monitoring_state: dict[str, Any] = {
+    "total_requests": 0,
     "total_predictions": 0,
     "eligible_predictions": 0,
     "not_eligible_predictions": 0,
+    "low_confidence_predictions": 0,
     "probability_sum": 0.0,
     "latency_ms_sum": 0.0,
     "error_count": 0,
 }
+
+# Tampon des traces distribuées récentes (ADR-0009)
+_recent_traces: list[dict[str, Any]] = []
 
 # Files d'abonnés pour le streaming temps-réel (SSE) vers l'interface logisticien
 _stream_subscribers: list[asyncio.Queue[dict[str, Any]]] = []
@@ -87,12 +128,36 @@ def _load_training_metrics() -> dict[str, float]:
 def _record_prediction(result: dict[str, Any], latency_ms: float) -> None:
     """Met à jour les compteurs de monitoring temps-réel (API + dérive ML)."""
     _monitoring_state["total_predictions"] += 1
+    proba = float(result.get("probability", 0.0))
     if result.get("express_eligible"):
         _monitoring_state["eligible_predictions"] += 1
     else:
         _monitoring_state["not_eligible_predictions"] += 1
-    _monitoring_state["probability_sum"] += float(result.get("probability", 0.0))
+    if 0.40 <= proba <= 0.60:
+        _monitoring_state["low_confidence_predictions"] += 1
+    _monitoring_state["probability_sum"] += proba
     _monitoring_state["latency_ms_sum"] += latency_ms
+
+
+def _compute_ml_live_metrics() -> dict[str, Any]:
+    """Calcule les indicateurs ML en direct et l'alerte de dérive (Prediction Drift)."""
+    total = _monitoring_state["total_predictions"]
+    avg_proba = round(_monitoring_state["probability_sum"] / total, 4) if total > 0 else 0.0
+    express_rate = round(_monitoring_state["eligible_predictions"] / total, 4) if total > 0 else 0.0
+    low_conf_rate = (
+        round(_monitoring_state["low_confidence_predictions"] / total, 4) if total > 0 else 0.0
+    )
+    drift_alert = bool(
+        total >= 20 and (express_rate < 0.15 or express_rate > 0.95 or low_conf_rate > 0.35)
+    )
+    return {
+        "eligible_predictions": _monitoring_state["eligible_predictions"],
+        "not_eligible_predictions": _monitoring_state["not_eligible_predictions"],
+        "express_rate": express_rate,
+        "avg_predicted_probability": avg_proba,
+        "low_confidence_rate": low_conf_rate,
+        "drift_alert": drift_alert,
+    }
 
 
 async def _publish_stream_event(event: dict[str, Any]) -> None:
@@ -118,10 +183,59 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title=f"API {PROJECT_NAME}",
-    description="Microservice MLOps d'inférence, monitoring et streaming temps-réel pour l'éligibilité à la livraison express",
+    description="Microservice MLOps d'inférence, observabilité (métriques/traces/logs/drift ML) et streaming temps-réel",
     version=MODEL_VERSION,
     lifespan=lifespan,
 )
+
+
+@app.middleware("http")
+async def observability_middleware(request: Request, call_next):
+    """Middleware d'observabilité : propagation de trace W3C, chronométrage et logs structurés JSON."""
+    trace_id = request.headers.get("X-Trace-ID") or uuid.uuid4().hex
+    span_id = uuid.uuid4().hex[:16]
+    start = time.perf_counter()
+
+    _monitoring_state["total_requests"] += 1
+    response = await call_next(request)
+    duration_ms = round((time.perf_counter() - start) * 1000.0, 3)
+
+    if response.status_code >= 400:
+        _monitoring_state["error_count"] += 1
+
+    response.headers["X-Trace-ID"] = trace_id
+    response.headers["X-Span-ID"] = span_id
+    response.headers["X-Process-Time-Ms"] = str(duration_ms)
+
+    span_record = {
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "trace_id": trace_id,
+        "span_id": span_id,
+        "method": request.method,
+        "path": request.url.path,
+        "status_code": response.status_code,
+        "duration_ms": duration_ms,
+    }
+    _recent_traces.append(span_record)
+    if len(_recent_traces) > 100:
+        _recent_traces.pop(0)
+
+    logger.info(
+        "HTTP %s %s -> %s (%.3f ms)",
+        request.method,
+        request.url.path,
+        response.status_code,
+        duration_ms,
+        extra={
+            "trace_id": trace_id,
+            "span_id": span_id,
+            "method": request.method,
+            "path": request.url.path,
+            "status_code": response.status_code,
+            "duration_ms": duration_ms,
+        },
+    )
+    return response
 
 
 class OrderInput(BaseModel):
@@ -190,7 +304,9 @@ def root():
         "message": f"Bienvenue sur l'API {PROJECT_NAME}",
         "docs": "/docs",
         "health": "/health",
-        "metrics": "/metrics",
+        "metrics_json": "/metrics",
+        "metrics_prometheus": "/metrics/prometheus",
+        "traces": "/monitoring/traces",
         "logisticien_realtime_ui": "/logisticien",
     }
 
@@ -226,27 +342,87 @@ def metrics():
     """Expose les métriques de performance système (API) et Machine Learning (entraînement + dérive temps-réel)."""
     total = _monitoring_state["total_predictions"]
     avg_latency = round(_monitoring_state["latency_ms_sum"] / total, 3) if total > 0 else 0.0
-    avg_proba = round(_monitoring_state["probability_sum"] / total, 4) if total > 0 else 0.0
-    express_rate = round(_monitoring_state["eligible_predictions"] / total, 4) if total > 0 else 0.0
 
     return MetricsResponse(
         uptime_seconds=round(time.time() - _start_time, 2),
         model_version=MODEL_VERSION,
         model_loaded=_model is not None,
         api_metrics={
+            "total_requests": _monitoring_state["total_requests"],
             "total_predictions": total,
             "error_count": _monitoring_state["error_count"],
             "avg_latency_ms": avg_latency,
             "active_stream_subscribers": len(_stream_subscribers),
         },
         ml_training_metrics=_load_training_metrics(),
-        ml_live_monitoring={
-            "eligible_predictions": _monitoring_state["eligible_predictions"],
-            "not_eligible_predictions": _monitoring_state["not_eligible_predictions"],
-            "express_rate": express_rate,
-            "avg_predicted_probability": avg_proba,
-        },
+        ml_live_monitoring=_compute_ml_live_metrics(),
     )
+
+
+@app.get("/metrics/prometheus", response_class=PlainTextResponse, tags=["Monitoring"])
+def prometheus_metrics():
+    """Expose les métriques API et ML au format standard Prometheus (scraping Prometheus/Grafana)."""
+    total = _monitoring_state["total_predictions"]
+    avg_latency = round(_monitoring_state["latency_ms_sum"] / total, 3) if total > 0 else 0.0
+    ml_live = _compute_ml_live_metrics()
+    ml_train = _load_training_metrics()
+    uptime = round(time.time() - _start_time, 2)
+
+    lines = [
+        "# HELP eligibilite_http_requests_total Nombre total de requetes HTTP recues",
+        "# TYPE eligibilite_http_requests_total counter",
+        f"eligibilite_http_requests_total {_monitoring_state['total_requests']}",
+        "# HELP eligibilite_http_errors_total Nombre total de reponses HTTP en erreur (4xx/5xx)",
+        "# TYPE eligibilite_http_errors_total counter",
+        f"eligibilite_http_errors_total {_monitoring_state['error_count']}",
+        "# HELP eligibilite_predictions_total Nombre total de predictions ML effectuees",
+        "# TYPE eligibilite_predictions_total counter",
+        f"eligibilite_predictions_total {total}",
+        "# HELP eligibilite_avg_latency_ms Latence moyenne d'inference en millisecondes",
+        "# TYPE eligibilite_avg_latency_ms gauge",
+        f"eligibilite_avg_latency_ms {avg_latency}",
+        "# HELP eligibilite_model_loaded Indique si le modele ML est charge en memoire (1=oui, 0=non)",
+        "# TYPE eligibilite_model_loaded gauge",
+        f"eligibilite_model_loaded {1 if _model is not None else 0}",
+        "# HELP eligibilite_uptime_seconds Duree de fonctionnement du service en secondes",
+        "# TYPE eligibilite_uptime_seconds gauge",
+        f"eligibilite_uptime_seconds {uptime}",
+        "# HELP eligibilite_ml_express_rate Taux de commandes predites eligibles express en production",
+        "# TYPE eligibilite_ml_express_rate gauge",
+        f"eligibilite_ml_express_rate {ml_live['express_rate']}",
+        "# HELP eligibilite_ml_avg_probability Probabilite moyenne predite en production",
+        "# TYPE eligibilite_ml_avg_probability gauge",
+        f"eligibilite_ml_avg_probability {ml_live['avg_predicted_probability']}",
+        "# HELP eligibilite_ml_low_confidence_rate Taux de predictions incertaines (0.40 <= p <= 0.60)",
+        "# TYPE eligibilite_ml_low_confidence_rate gauge",
+        f"eligibilite_ml_low_confidence_rate {ml_live['low_confidence_rate']}",
+        "# HELP eligibilite_ml_drift_alert Alerte de derive des predictions ML (1=alerte, 0=ok)",
+        "# TYPE eligibilite_ml_drift_alert gauge",
+        f"eligibilite_ml_drift_alert {1 if ml_live['drift_alert'] else 0}",
+    ]
+    if "accuracy" in ml_train:
+        lines.extend([
+            "# HELP eligibilite_ml_training_accuracy Accuracy du modele actif lors du dernier entrainement",
+            "# TYPE eligibilite_ml_training_accuracy gauge",
+            f"eligibilite_ml_training_accuracy {ml_train['accuracy']}",
+        ])
+    if "roc_auc" in ml_train:
+        lines.extend([
+            "# HELP eligibilite_ml_training_roc_auc ROC-AUC du modele actif lors du dernier entrainement",
+            "# TYPE eligibilite_ml_training_roc_auc gauge",
+            f"eligibilite_ml_training_roc_auc {ml_train['roc_auc']}",
+        ])
+    return PlainTextResponse("\n".join(lines) + "\n", media_type="text/plain; version=0.0.4")
+
+
+@app.get("/monitoring/traces", tags=["Monitoring"])
+def get_recent_traces(limit: int = 20):
+    """Retourne les dernières traces HTTP (X-Trace-ID, X-Span-ID, latence) pour le diagnostic distribué."""
+    return {
+        "service": PROJECT_NAME,
+        "count": len(_recent_traces[-limit:]),
+        "traces": list(reversed(_recent_traces[-limit:])),
+    }
 
 
 @app.post("/predict", response_model=PredictionResponse, tags=["Inférence"])
@@ -256,7 +432,6 @@ def predict(order: OrderInput, threshold: float = DEFAULT_THRESHOLD):
     if _model is None:
         load_model()
         if _model is None:
-            _monitoring_state["error_count"] += 1
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail="Le modèle n'est pas encore entraîné ou chargé.",
@@ -277,7 +452,6 @@ def predict_batch(request: BatchPredictionRequest):
     if _model is None:
         load_model()
         if _model is None:
-            _monitoring_state["error_count"] += 1
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail="Le modèle n'est pas encore entraîné ou chargé.",
